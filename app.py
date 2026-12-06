@@ -77,9 +77,19 @@ LLAMA_NO_MMPROJ_OFFLOAD = (
 LLAMA_CACHE_REUSE = int(os.environ.get("LLAMA_CACHE_REUSE", "0"))
 if LLAMA_CACHE_REUSE < 0:
     raise ValueError("LLAMA_CACHE_REUSE must be zero or a positive integer")
-LLAMA_GPU_LAYERS = int(os.environ.get("LLAMA_GPU_LAYERS", "0"))
-if not 0 <= LLAMA_GPU_LAYERS <= 999:
-    raise ValueError("LLAMA_GPU_LAYERS must be between 0 and 999")
+_LLAMA_GPU_LAYERS_RAW = os.environ.get("LLAMA_GPU_LAYERS", "auto").strip().lower()
+if _LLAMA_GPU_LAYERS_RAW in {"", "auto"}:
+    LLAMA_GPU_LAYERS: int | str | None = None
+elif _LLAMA_GPU_LAYERS_RAW == "all":
+    LLAMA_GPU_LAYERS = "all"
+elif _LLAMA_GPU_LAYERS_RAW.isascii() and _LLAMA_GPU_LAYERS_RAW.isdecimal():
+    LLAMA_GPU_LAYERS = int(_LLAMA_GPU_LAYERS_RAW)
+    if not 0 <= LLAMA_GPU_LAYERS <= 999:
+        raise ValueError("LLAMA_GPU_LAYERS must be between 0 and 999")
+else:
+    raise ValueError(
+        "LLAMA_GPU_LAYERS must be 'auto', 'all', or an integer between 0 and 999"
+    )
 LLAMA_BATCH_SIZE = int(os.environ.get("LLAMA_BATCH_SIZE", "0"))
 if LLAMA_BATCH_SIZE < 0:
     raise ValueError("LLAMA_BATCH_SIZE must be zero or a positive integer")
@@ -90,6 +100,10 @@ LLAMA_PARALLEL = int(os.environ.get("LLAMA_PARALLEL", "0"))
 if not 0 <= LLAMA_PARALLEL <= 8192:
     raise ValueError("LLAMA_PARALLEL must be between 0 and 8192")
 LLAMA_CORS_ORIGINS = os.environ.get("LLAMA_CORS_ORIGINS", "").strip()
+LLAMA_ALLOW_UNAUTHENTICATED_TOOLS = (
+    os.environ.get("LLAMA_ALLOW_UNAUTHENTICATED_TOOLS", "true").strip().lower()
+    in {"1", "true", "yes", "on"}
+)
 LLAMA_FLASH_ATTN = (
     os.environ.get("LLAMA_FLASH_ATTN", "false").strip().lower()
     in {"1", "true", "yes", "on"}
@@ -118,6 +132,15 @@ LLAMA_MTP_BY_DEFAULT = (
     in {"1", "true", "yes", "on"}
 )
 QUANTIZATION_RE = re.compile(r"(?i)^q[0-9]+$")
+ACTIVE_PARAM_RE = re.compile(r"(?i)^[ae][0-9]+b$")
+PARAM_SIZE_RE = re.compile(r"(?i)^[0-9]+(?:\.[0-9]+)?b$")
+SPLIT_STANDARD_RE = re.compile(
+    r"(?i)^(?P<base>.+)-(?P<index>[0-9]{5})-of-(?P<total>[0-9]{5})$"
+)
+SPLIT_PART_RE = re.compile(
+    r"(?i)^(?P<base>.+?)[-_. ]?part[-_. ]?(?P<index>[0-9]+)$"
+)
+SPLIT_ALIAS_DIR = ".split-aliases"
 TRAY_TOOLTIP = os.environ["TRAY_TOOLTIP"].strip()
 WEB_SEARCH_MAX_RESULTS = int(
     os.environ.get("WEB_SEARCH_MAX_RESULTS", str(DEFAULT_MAX_RESULTS))
@@ -334,40 +357,201 @@ class LlamaServerManager:
         )
 
     @classmethod
+    def _mmproj_candidates(cls, model_path: Path) -> tuple[Path, Path]:
+        return (
+            model_path.with_name(
+                f"{cls._mmproj_stem(model_path.stem)}-mmproj.gguf"
+            ),
+            model_path.with_name(f"{model_path.stem}-mmproj.gguf"),
+        )
+
+    @classmethod
+    def _find_mmproj_path(cls, model_path: Path) -> Path | None:
+        for candidate in cls._mmproj_candidates(model_path):
+            if candidate.is_file():
+                return candidate
+        return None
+
+    @classmethod
+    def _mtp_candidates(cls, model_path: Path) -> tuple[Path, Path]:
+        return (
+            model_path.with_name(f"{cls._mmproj_stem(model_path.stem)}-mtp.gguf"),
+            model_path.with_name(f"{model_path.stem}-mtp.gguf"),
+        )
+
+    @classmethod
     def _mtp_draft_path_for(cls, model_path: Path) -> Path | None:
         if "mtp" in model_path.name.lower():
             return None
-        draft = model_path.with_name(f"{cls._mmproj_stem(model_path.stem)}-mtp.gguf")
-        return draft if draft.is_file() else None
+        for candidate in cls._mtp_candidates(model_path):
+            if candidate.is_file():
+                return candidate
+        return None
 
     @classmethod
     def _display_name(cls, stem: str, quantization: str | None) -> str:
-        parts = [
-            token
-            for token in stem.split("-")
-            if token.lower() != "mtp"
-            and (quantization is None or token.lower() != quantization.lower())
-        ]
-        name = "-".join(parts)
+        parts = []
+        for token in stem.split("-"):
+            if token.lower() == "mtp":
+                continue
+            if quantization is not None and token.lower() == quantization.lower():
+                continue
+            if ACTIVE_PARAM_RE.fullmatch(token):
+                token = token.upper()
+            elif PARAM_SIZE_RE.fullmatch(token):
+                token = token[:-1] + "B"
+            parts.append(token)
+        name = " ".join(parts)
         return name[:1].upper() + name[1:]
+
+    def _split_alias_paths(self, base: str, parts: list[Path]) -> list[Path]:
+        alias_dir = self.models_dir / SPLIT_ALIAS_DIR
+        total = len(parts)
+        return [
+            alias_dir / f"{base}-{index + 1:05d}-of-{total:05d}.gguf"
+            for index in range(total)
+        ]
+
+    @staticmethod
+    def _ensure_hardlink(source: Path, alias: Path) -> None:
+        if alias.exists():
+            try:
+                source_stat = source.stat()
+                alias_stat = alias.stat()
+                if (
+                    source_stat.st_size == alias_stat.st_size
+                    and source_stat.st_mtime_ns == alias_stat.st_mtime_ns
+                    and source_stat.st_ino == alias_stat.st_ino
+                ):
+                    return
+            except OSError:
+                pass
+            try:
+                alias.unlink()
+            except OSError:
+                pass
+        try:
+            os.link(source, alias)
+        except OSError as link_error:
+            try:
+                alias.unlink(missing_ok=True)
+            except OSError:
+                pass
+            try:
+                os.symlink(source, alias)
+            except OSError as symlink_error:
+                raise RuntimeError(
+                    f"could not link split model part {source.name}: "
+                    f"hardlink failed ({link_error}); "
+                    f"symlink failed ({symlink_error})"
+                ) from symlink_error
+
+    @classmethod
+    def _split_base_and_index(cls, path: Path) -> tuple[str, int, int] | None:
+        standard = SPLIT_STANDARD_RE.fullmatch(path.stem)
+        if standard is not None:
+            total = int(standard.group("total"))
+            if total > 1:
+                return standard.group("base"), int(standard.group("index")), total
+        part = SPLIT_PART_RE.fullmatch(path.stem)
+        if part is not None:
+            return part.group("base"), int(part.group("index")), 0
+        return None
 
     def scan_models(self) -> list[dict[str, Any]]:
         self.models_dir.mkdir(parents=True, exist_ok=True)
         models: list[dict[str, Any]] = []
         paths = [p for p in self.models_dir.glob("*.gguf") if p.is_file()]
-        draft_names = {
-            draft.name
-            for path in paths
-            if "mmproj" not in path.name.lower() and "mtp" not in path.name.lower()
-            for draft in [path.with_name(f"{self._mmproj_stem(path.stem)}-mtp.gguf")]
-            if draft.is_file()
-        }
-        for path in sorted(paths, key=lambda item: item.name.lower()):
-            if "mmproj" in path.name.lower() or path.name in draft_names:
+        draft_names: set[str] = set()
+        for path in paths:
+            name_lower = path.name.lower()
+            if "mmproj" in name_lower or "mtp" in name_lower:
                 continue
-            mmproj_path = path.with_name(f"{self._mmproj_stem(path.stem)}-mmproj.gguf")
+            parsed = self._split_base_and_index(path)
+            base_stem = parsed[0] if parsed is not None else path.stem
+            representative = self.models_dir / f"{base_stem}.gguf"
+            for draft in self._mtp_candidates(representative):
+                draft_names.add(draft.name)
+        candidates = [
+            path
+            for path in sorted(paths, key=lambda item: item.name.lower())
+            if "mmproj" not in path.name.lower() and path.name not in draft_names
+        ]
+
+        split_groups: dict[str, dict[str, Any]] = {}
+        standard_groups: dict[str, dict[int, Path]] = {}
+        plain: list[Path] = []
+        for path in candidates:
+            parsed = self._split_base_and_index(path)
+            if parsed is None:
+                plain.append(path)
+                continue
+            base, index, total = parsed
+            if total > 1:
+                standard_groups.setdefault(base.casefold(), {})[index] = path
+            else:
+                split_groups.setdefault(base.casefold(), {"base": base, "parts": []})
+                split_groups[base.casefold()]["parts"].append((index, path))
+
+        groups: list[dict[str, Any]] = []
+        for parts_by_index in standard_groups.values():
+            ordered = [parts_by_index[index] for index in sorted(parts_by_index)]
+            first = ordered[0]
+            base = SPLIT_STANDARD_RE.fullmatch(first.stem).group("base")
+            groups.append(
+                {
+                    "base": base,
+                    "parts": ordered,
+                    "alias": False,
+                }
+            )
+        for group in split_groups.values():
+            parts = group["parts"]
+            if len(parts) < 2:
+                plain.extend(path for _, path in parts)
+                continue
+            parts.sort(key=lambda item: item[0])
+            ordered = [path for _, path in parts]
+            groups.append(
+                {
+                    "base": group["base"],
+                    "parts": ordered,
+                    "alias": True,
+                }
+            )
+
+        for group in groups:
+            base = group["base"]
+            parts = group["parts"]
+            representative = self.models_dir / f"{base}.gguf"
+            quantization = self._extract_quantization(base)
+            display_name = self._display_name(base, quantization)
+            mmproj_path = self._find_mmproj_path(representative)
+            mtp_draft = self._mtp_draft_path_for(representative)
+            aliases = self._split_alias_paths(base, parts)
+            models.append(
+                {
+                    "name": display_name,
+                    "filename": parts[0].name,
+                    "size_bytes": sum(part.stat().st_size for part in parts),
+                    "quantization": quantization,
+                    "has_mmproj": mmproj_path is not None,
+                    "uses_mtp": "mtp" in base.lower() or mtp_draft is not None,
+                    "mtp_draft": mtp_draft.name if mtp_draft else None,
+                    "_load_path": str(aliases[0]),
+                    "_source_path": str(parts[0].resolve()),
+                    "_split_base": base,
+                    "_split_sources": [str(part.resolve()) for part in parts]
+                    if group["alias"]
+                    else [],
+                    "_split_count": len(parts),
+                }
+            )
+
+        for path in plain:
             quantization = self._extract_quantization(path.stem)
             display_name = self._display_name(path.stem, quantization)
+            mmproj_path = self._find_mmproj_path(path)
             mtp_draft = self._mtp_draft_path_for(path)
             models.append(
                 {
@@ -375,14 +559,21 @@ class LlamaServerManager:
                     "filename": path.name,
                     "size_bytes": path.stat().st_size,
                     "quantization": quantization,
-                    "has_mmproj": mmproj_path.is_file(),
+                    "has_mmproj": mmproj_path is not None,
                     "uses_mtp": "mtp" in path.name.lower() or mtp_draft is not None,
                     "mtp_draft": mtp_draft.name if mtp_draft else None,
+                    "_load_path": str(path.resolve()),
+                    "_source_path": str(path.resolve()),
+                    "_split_base": path.stem,
+                    "_split_sources": [],
+                    "_split_count": 1,
                 }
             )
+
+        models.sort(key=lambda item: item["filename"].lower())
         return models
 
-    def _validated_model_path(self, filename: Any) -> Path:
+    def _validated_model_path(self, filename: Any) -> tuple[Path, Path]:
         if not isinstance(filename, str) or not filename or len(filename) > 255:
             raise ValueError("model must be a non-empty GGUF filename")
         if Path(filename).name != filename or not filename.lower().endswith(".gguf"):
@@ -390,10 +581,39 @@ class LlamaServerManager:
         available = {item["filename"]: item for item in self.scan_models()}
         if filename not in available:
             raise ValueError("selected model is not available")
-        candidate = (self.models_dir / filename).resolve()
-        if candidate.parent != self.models_dir.resolve() or not candidate.is_file():
-            raise ValueError("invalid model path")
-        return candidate
+        entry = available[filename]
+        split_sources = [
+            Path(source) for source in entry.get("_split_sources") or []
+        ]
+        if split_sources:
+            base = str(entry.get("_split_base") or "")
+            aliases = self._split_alias_paths(base, split_sources)
+            alias_dir = aliases[0].parent
+            alias_dir.mkdir(parents=True, exist_ok=True)
+            for source, alias in zip(split_sources, aliases):
+                if not source.is_file():
+                    raise ValueError(
+                        f"split model part is missing: {source.name}"
+                    )
+                self._ensure_hardlink(source, alias)
+            load_path = aliases[0].resolve()
+            companion_path = (self.models_dir / f"{base}.gguf").resolve()
+        else:
+            load_path = Path(entry["_load_path"]).resolve()
+            if int(entry.get("_split_count") or 1) > 1:
+                base = str(entry.get("_split_base") or "")
+                companion_path = (self.models_dir / f"{base}.gguf").resolve()
+            else:
+                companion_path = load_path
+        models_root = self.models_dir.resolve()
+        for path in (load_path, companion_path):
+            try:
+                path.relative_to(models_root)
+            except ValueError:
+                raise ValueError("invalid model path") from None
+        if not load_path.is_file():
+            raise ValueError("selected model file is missing")
+        return load_path, companion_path
 
     def build_command(
         self,
@@ -404,7 +624,7 @@ class LlamaServerManager:
         use_mtp: Any = None,
         reasoning_budget: Any = None,
     ) -> list[str]:
-        model_path = self._validated_model_path(filename)
+        load_path, companion_path = self._validated_model_path(filename)
         selected_context_size = validate_context_size(context_size)
         selected_reasoning_budget = validate_reasoning_budget(reasoning_budget)
         should_load_mmproj = validate_load_mmproj(load_mmproj)
@@ -415,10 +635,10 @@ class LlamaServerManager:
         command = [
             str(self.executable),
             "-m",
-            str(model_path),
+            str(load_path),
         ]
-        mmproj_path = model_path.with_name(f"{self._mmproj_stem(model_path.stem)}-mmproj.gguf")
-        if should_load_mmproj and mmproj_path.is_file():
+        mmproj_path = self._find_mmproj_path(companion_path)
+        if should_load_mmproj and mmproj_path is not None:
             command.extend(["--mmproj", str(mmproj_path)])
             if LLAMA_NO_MMPROJ_OFFLOAD:
                 command.append("--no-mmproj-offload")
@@ -430,7 +650,7 @@ class LlamaServerManager:
         )
         if LLAMA_FLASH_ATTN:
             command.extend(["--flash-attn", "on"])
-        if LLAMA_GPU_LAYERS > 0:
+        if LLAMA_GPU_LAYERS is not None:
             command.extend(["-ngl", str(LLAMA_GPU_LAYERS)])
         kv_cache_type_k = LLAMA_KV_CACHE_TYPES[LLAMA_KV_CACHE_TYPE_K]
         kv_cache_type_v = LLAMA_KV_CACHE_TYPES[LLAMA_KV_CACHE_TYPE_V]
@@ -451,11 +671,11 @@ class LlamaServerManager:
         if LLAMA_CORS_ORIGINS:
             command.extend(["--cors-origins", LLAMA_CORS_ORIGINS])
         command.extend(["--host", LLAMA_HOST, "--port", str(LLAMA_PORT)])
-        mtp_draft_path = self._mtp_draft_path_for(model_path)
+        mtp_draft_path = self._mtp_draft_path_for(companion_path)
         if should_use_mtp:
             if mtp_draft_path is not None:
                 command.extend(["--model-draft", str(mtp_draft_path)])
-            if "mtp" in model_path.name.lower() or mtp_draft_path is not None:
+            if "mtp" in companion_path.name.lower() or mtp_draft_path is not None:
                 command.extend(
                     [
                         "--spec-type",
@@ -474,6 +694,8 @@ class LlamaServerManager:
         if "--jinja" in command and web_search_arguments[:1] == ["--jinja"]:
             web_search_arguments = web_search_arguments[1:]
         command.extend(web_search_arguments)
+        if should_enable_web_search and LLAMA_ALLOW_UNAUTHENTICATED_TOOLS:
+            command.append("--allow-unauthenticated-tools")
         return command
 
     def _matching_processes(self) -> list[psutil.Process]:
@@ -496,8 +718,18 @@ class LlamaServerManager:
         for index, argument in enumerate(arguments[:-1]):
             if argument in {"--model", "-m"}:
                 candidate = Path(arguments[index + 1])
-                if candidate.suffix.lower() == ".gguf":
-                    return candidate.name
+                if candidate.suffix.lower() != ".gguf":
+                    continue
+                try:
+                    for model in self.scan_models():
+                        if (
+                            Path(model.get("_load_path", "")).name.casefold()
+                            == candidate.name.casefold()
+                        ):
+                            return model["filename"]
+                except OSError:
+                    pass
+                return candidate.name
         return None
 
     def _context_size_from_process(self, process: psutil.Process) -> int | None:
@@ -1290,7 +1522,11 @@ def health() -> Response:
 
 @app.get("/api/models")
 def api_models() -> Response:
-    return jsonify({"models": manager.scan_models()})
+    models = [
+        {key: value for key, value in model.items() if not key.startswith("_")}
+        for model in manager.scan_models()
+    ]
+    return jsonify({"models": models})
 
 
 @app.get("/api/status")

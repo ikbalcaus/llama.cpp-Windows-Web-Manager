@@ -259,6 +259,40 @@ MTP launch options. The quantization is shown separately in the model list in
 uppercase after the file size, for example
 `model-name-q4-mtp.gguf · 21.11 GB · Q4`.
 
+Active-parameter tokens are shown in uppercase: a name containing `a3b` or
+`e4b` (any number, such as `a22b`) is displayed as `A3B` or `E4B`. Parameter
+sizes also get an uppercase `B` (`35b` → `35B`), and hyphens in the display name
+become spaces — for example, `qwen4-35b-q4-a3b-part1.gguf` is shown as
+`Qwen4 35B A3B`.
+
+### Split models
+
+GGUF models split across multiple files appear as one model card. Two naming
+styles are recognized:
+
+- **Standard** – `model-00001-of-00002.gguf`, `model-00002-of-00002.gguf`;
+  only the first part is listed, and llama.cpp finds the rest itself.
+- **Part suffix** – `model-part1.gguf`, `model-part2.gguf` (also `-part-1`,
+  `_part1`, or `part1`). The manager creates hard links with the standard
+  numbered names inside `<MODELS_DIR>\.split-aliases` and passes the first link
+  to llama-server. If hard links are unavailable, it falls back to symbolic
+  links. The alias folder is not scanned as a model.
+
+The card's size is the sum of all parts, and the companions (`mmproj`, MTP
+draft) are looked up from the base name without the part suffix and with or
+without the quantization token. For example, for
+`qwen4-35b-a3b-q4-part1.gguf` + `qwen4-35b-a3b-q4-part2.gguf`, the manager
+attaches:
+
+```text
+qwen4-35b-a3b-mmproj.gguf       (or qwen4-35b-a3b-q4-mmproj.gguf)
+qwen4-35b-a3b-mtp.gguf          (or qwen4-35b-a3b-q4-mtp.gguf)
+```
+
+The `mmproj` file enables the vision toggle and is passed as `--mmproj`; the
+MTP file is hidden from the model list, enables the MTP toggle, and is passed
+as `--model-draft` with `--spec-type draft-mtp`.
+
 ### MTP (multi-token prediction)
 
 MTP can come from two sources:
@@ -267,10 +301,10 @@ MTP can come from two sources:
   draft exists (a name like `model-name-q4-mtp.gguf` on its own). The manager
   launches it with `--spec-type draft-mtp --spec-draft-n-max`.
 - **Separate draft file** – the draft shares the same base name as the main
-  model but without the quantization token, e.g. main `model-name-q4.gguf`
-  paired with `model-name-mtp.gguf`. The `-mtp` file is recognized as a draft,
-  hidden from the model list, and the main card launches with
-  `--model-draft model-name-mtp.gguf` followed by the same `--spec-type` flags.
+  model, with or without the quantization token, e.g. main `model-name-q4.gguf`
+  paired with `model-name-mtp.gguf` or `model-name-q4-mtp.gguf`. The `-mtp`
+  file is recognized as a draft, hidden from the model list, and the main card
+  launches with `--model-draft ...` followed by the same `--spec-type` flags.
 
 In both cases the model card shows the `MTP` feature badge. MTP is enabled by
 default for models that support it. Use the `MTP` toggle on the model card (or
@@ -322,11 +356,12 @@ required and will fail startup if missing.
 | `LLAMA_KV_CACHE_TYPE_K` | `off` | Key cache type `4`, `8`, or `off`; maps to `--cache-type-k` |
 | `LLAMA_KV_CACHE_TYPE_V` | `off` | Value cache type `4`, `8`, or `off`; maps to `--cache-type-v` |
 | `LLAMA_CACHE_REUSE` | `0` | Adds `--cache-reuse N`; `0` omits the flag |
-| `LLAMA_GPU_LAYERS` | `0` | Adds `-ngl N` (0–999); `0` omits the flag |
+| `LLAMA_GPU_LAYERS` | `auto` | Adds `-ngl auto`, `-ngl all`, or `-ngl N` (0–999); `auto` lets llama.cpp fit layers to free VRAM |
 | `LLAMA_BATCH_SIZE` | `0` | Adds `-b N`; `0` omits the flag |
 | `LLAMA_UBATCH_SIZE` | `0` | Adds `-ub N`; `0` omits the flag |
 | `LLAMA_PARALLEL` | `0` | Adds `-np N` (0–8192); `0` omits the flag |
 | `LLAMA_CORS_ORIGINS` | *(empty)* | Adds `--cors-origins <value>`; empty keeps llama-server's default |
+| `LLAMA_ALLOW_UNAUTHENTICATED_TOOLS` | `true` | Adds `--allow-unauthenticated-tools` when web search/MCP tools are enabled |
 | `WEB_LOG_LINES` | – | Max in-memory console lines kept for the website |
 | `TRAY_ENABLED` | – | Show the notification-area icon when `true` |
 | `TRAY_TOOLTIP` | – | Tray icon tooltip text |
@@ -367,7 +402,7 @@ plus these settings:
 ```text
 llama-server -m <model> [-c <context>]
   [--flash-attn on]                  when LLAMA_FLASH_ATTN=true
-  [-ngl N]                           when LLAMA_GPU_LAYERS>0 (0–999)
+  [-ngl auto|all|N]                 from LLAMA_GPU_LAYERS (auto by default)
   [--cache-type-k q4_0|q8_0]         when LLAMA_KV_CACHE_TYPE_K is 4/8
   [--cache-type-v q4_0|q8_0]         when LLAMA_KV_CACHE_TYPE_V is 4/8
   --reasoning-budget N
@@ -381,6 +416,7 @@ llama-server -m <model> [-c <context>]
   [--model-draft <draft>]            when MTP enabled and a draft file exists
   [--spec-type draft-mtp --spec-draft-n-max N]  when MTP enabled and the model supports it
   [--jinja --ui-mcp-proxy --mcp-servers-json ... --ui-config ...]  when web search enabled
+  [--allow-unauthenticated-tools]    when web search is enabled and LLAMA_ALLOW_UNAUTHENTICATED_TOOLS=true
 ```
 
 ## API
@@ -416,6 +452,10 @@ filenames, and absolute paths.
   `LLAMA_CORS_ORIGINS` to the exact origin, e.g.
   `http://192.168.100.9:8080`, or to `*` to allow any origin. Prefer a specific
   origin on untrusted networks.
+- **`server tools, MCP servers or MCP proxy are enabled on a non-loopback address without an API key`** – newer llama.cpp builds refuse to start in this configuration. Keep
+  `LLAMA_ALLOW_UNAUTHENTICATED_TOOLS=true` (the default) to pass
+  `--allow-unauthenticated-tools`, or bind llama-server to `127.0.0.1` with
+  `LLAMA_HOST=127.0.0.1`. Only allow unauthenticated tools on a trusted network.
 - **`--cors-origins *` security warning** – llama-server warns when CORS allows
   all origins without an API key. For LAN or public use, either restrict
   `LLAMA_CORS_ORIGINS` to a specific origin or set an API key on llama-server.
@@ -428,6 +468,10 @@ filenames, and absolute paths.
 - **Port conflicts** – llama-server, Flask, and Caddy use 8080, 8081, and 8082;
   ComfyUI uses 8188. Change them together in `.env`; Caddy reads the same
   variables, and Tailscale always targets `CADDY_PORT`.
+- **Large MoE model generates only a few tokens/s** – newer llama.cpp builds
+  auto-fit layers to free VRAM (`--fit on`). Setting `LLAMA_GPU_LAYERS=999`
+  disables that fitting and can force most of the model onto the CPU. Keep
+  `LLAMA_GPU_LAYERS=auto` so llama.cpp distributes the model itself.
 - **ComfyUI does not start** – confirm `LOAD_COMFY_UI=true`, `COMFY_UI_DIR`
   contains `main.py` and `.venv\Scripts\python.exe`, the optional
   `COMFY_UI_EXTRA_MODEL_PATHS_CONFIG` file exists, and port `COMFY_UI_PORT` is

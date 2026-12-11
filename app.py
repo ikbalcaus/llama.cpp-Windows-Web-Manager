@@ -5,6 +5,8 @@ import csv
 import io
 import ipaddress
 import json
+import logging
+import logging.handlers
 import os
 import re
 import shutil
@@ -12,6 +14,8 @@ import signal
 import subprocess
 import sys
 import threading
+import time
+import traceback
 import urllib.error
 import urllib.request
 import webbrowser
@@ -38,6 +42,70 @@ from web_search import (
 
 PROJECT_DIR = Path(__file__).resolve().parent
 load_dotenv(PROJECT_DIR / ".env")
+
+LOG_FILE: Path | None = None
+try:
+    LOG_DIR = PROJECT_DIR / "logs"
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    LOG_FILE = LOG_DIR / "manager.log"
+except OSError:
+    LOG_FILE = None
+
+LOGGER = logging.getLogger("llama-manager")
+LOGGER.setLevel(logging.INFO)
+LOGGER.propagate = False
+if LOG_FILE is not None and not LOGGER.handlers:
+    try:
+        _log_handler = logging.handlers.RotatingFileHandler(
+            LOG_FILE,
+            maxBytes=2_000_000,
+            backupCount=3,
+            encoding="utf-8",
+        )
+        _log_handler.setFormatter(
+            logging.Formatter(
+                "%(asctime)s %(levelname)s [%(threadName)s] %(message)s"
+            )
+        )
+        LOGGER.addHandler(_log_handler)
+    except OSError:
+        pass
+
+if LOG_FILE is not None and (sys.stdout is None or sys.stderr is None):
+    try:
+        _log_stream = open(LOG_FILE, "a", encoding="utf-8", buffering=1)
+        if sys.stdout is None:
+            sys.stdout = _log_stream
+        if sys.stderr is None:
+            sys.stderr = _log_stream
+    except OSError:
+        pass
+
+
+def _log_uncaught_exception(
+    exc_type: type[BaseException],
+    exc_value: BaseException,
+    exc_traceback: Any,
+) -> None:
+    LOGGER.error(
+        "Uncaught exception",
+        exc_info=(exc_type, exc_value, exc_traceback),
+    )
+    if sys.stderr is not None:
+        traceback.print_exception(exc_type, exc_value, exc_traceback)
+
+
+def _log_uncaught_thread_exception(args: Any) -> None:
+    LOGGER.error(
+        "Uncaught exception in thread %s",
+        getattr(args.thread, "name", "?"),
+        exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+    )
+
+
+sys.excepthook = _log_uncaught_exception
+if hasattr(threading, "excepthook"):
+    threading.excepthook = _log_uncaught_thread_exception
 
 FRONTEND_DIR = Path(
     os.environ.get("FRONTEND_DIR", str(PROJECT_DIR / "frontend"))
@@ -209,6 +277,8 @@ class EventLog:
             self._entries.append(
                 {"timestamp": utc_now(), "source": source, "message": cleaned}
             )
+        if source != "comfy-ui":
+            LOGGER.info("[%s] %s", source, cleaned)
 
     def entries(self, limit: int) -> list[dict[str, str]]:
         with self._lock:
@@ -2118,6 +2188,13 @@ def build_service_processes() -> list[ServiceProcess]:
 def run() -> int:
     from waitress import create_server
 
+    LOGGER.info(
+        "Starting manager: llama=%s caddy=%s comfy=%s tailscale=%s",
+        LLAMA_SERVER_PATH,
+        CADDY_PATH,
+        LOAD_COMFY_UI,
+        ENABLE_TAILSCALE,
+    )
     validate_configuration()
     environment = os.environ.copy()
     comfy_started = LOAD_COMFY_UI and try_start_comfy_ui()
@@ -2125,7 +2202,12 @@ def run() -> int:
     for service in services:
         service.stop_existing()
     for service in services:
-        service.start(environment)
+        try:
+            service.start(environment)
+        except OSError as exc:
+            log_runtime_message(
+                f"{Path(service.command[0]).name} failed to start: {exc}"
+            )
     add_startup_messages(comfy_started)
 
     server = create_server(app, host=FLASK_HOST, port=FLASK_PORT, threads=8)
@@ -2144,6 +2226,7 @@ def run() -> int:
         if stopping.is_set():
             return
         stopping.set()
+        LOGGER.info("Shutting down")
         manager.shutdown()
         comfy_manager.shutdown()
         resource_monitor.shutdown()
@@ -2159,15 +2242,51 @@ def run() -> int:
         signal.signal(signal.SIGTERM, shutdown)
 
     def monitor_services() -> None:
-        while not stopping.wait(0.5):
-            if any(
-                service.process is not None and service.process.poll() is not None
-                for service in services
-            ):
-                shutdown()
-                return
+        states = {
+            id(service): {"attempts": 0, "next_retry": 0.0, "gave_up": False}
+            for service in services
+        }
+        while not stopping.wait(2.0):
+            now = time.monotonic()
+            for service in services:
+                state = states[id(service)]
+                process = service.process
+                if process is not None and process.poll() is None:
+                    state["attempts"] = 0
+                    state["next_retry"] = 0.0
+                    state["gave_up"] = False
+                    continue
+                if state["gave_up"] or now < state["next_retry"]:
+                    continue
+                label = Path(service.command[0]).name
+                if state["attempts"] >= 10:
+                    state["gave_up"] = True
+                    log_runtime_message(
+                        f"{label} is still not running after 10 restart "
+                        "attempts; giving up"
+                    )
+                    continue
+                state["attempts"] += 1
+                delay = min(60.0, 10.0 * state["attempts"])
+                state["next_retry"] = now + delay
+                code = process.poll() if process is not None else None
+                reason = (
+                    f"exited with code {code}"
+                    if process is not None
+                    else "is not running"
+                )
+                log_runtime_message(
+                    f"{label} {reason}; restart attempt "
+                    f"{state['attempts']}/10 in {delay:.0f}s"
+                )
+                try:
+                    service.start(environment)
+                except OSError as exc:
+                    LOGGER.exception("%s restart failed", label)
+                    log_runtime_message(f"{label} restart failed: {exc}")
 
     threading.Thread(target=monitor_services, name="service-monitor", daemon=True).start()
+    LOGGER.info("Manager startup complete")
     use_tray = os.name == "nt" and TRAY_ENABLED and "--no-tray" not in sys.argv[1:]
     try:
         if use_tray:
@@ -2176,8 +2295,13 @@ def run() -> int:
                 name="waitress-server",
                 daemon=True,
             ).start()
-            tray_icon = create_tray_icon(shutdown)
-            tray_icon.run()
+            try:
+                tray_icon = create_tray_icon(shutdown)
+                tray_icon.run()
+            except Exception:
+                LOGGER.exception("Tray icon failed; continuing headless")
+                log_runtime_message("Tray icon failed; running without tray")
+                stopping.wait()
         else:
             server.run()
     finally:
@@ -2193,5 +2317,9 @@ if __name__ == "__main__":
     try:
         raise SystemExit(run())
     except (FileNotFoundError, OSError, RuntimeError, ValueError) as error:
+        LOGGER.exception("Startup failed")
         print(f"Startup failed: {error}", file=sys.stderr, flush=True)
         raise SystemExit(1) from None
+    except Exception:
+        LOGGER.exception("Fatal error")
+        raise

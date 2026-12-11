@@ -133,9 +133,11 @@ In console-only mode, `Ctrl+C` performs the same clean shutdown.
 
 Child executables are started with `CREATE_NO_WINDOW` (no console windows). Caddy
 and an enabled Tailscale Serve/Funnel endpoint write their output to nowhere;
-llama-server and ComfyUI output is kept only in bounded in-memory buffers for
-the website console. It is never printed by `app.py` and never written to a log
-file. The startup URL announcements are printed only when a console is present.
+llama-server output is kept in a bounded in-memory buffer and also appended to
+`logs\manager.log` (rotated at 2 MB, up to 4 files). ComfyUI's high-volume output
+is kept only in the website console. The log file is useful when the app is
+started with `pythonw.exe`, where there is no console. Startup URL announcements
+are printed to the console when one is present.
 
 ## Remote access with Tailscale
 
@@ -447,6 +449,12 @@ filenames, and absolute paths.
 
 ## Troubleshooting
 
+- **The app does not start automatically at login** – open
+  `logs\manager.log`; startup errors, service exits, and retries are written
+  there. Caddy and Tailscale are retried up to 10 times instead of stopping the
+  whole app, so a slow Tailscale service no longer prevents startup. Also check
+  **Task Manager → Startup apps** to confirm the Startup-folder shortcut is
+  enabled, and run `python app.py --no-tray` from a console to see live errors.
 - **`(CORS) skip non-localhost origin: http://192.168.x.x:8080`** – llama-server
   is rejecting browser origins that are not `localhost`. Set
   `LLAMA_CORS_ORIGINS` to the exact origin, e.g.

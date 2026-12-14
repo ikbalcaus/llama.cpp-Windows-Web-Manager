@@ -28,6 +28,7 @@ from typing import Any, Iterable
 import psutil
 from dotenv import load_dotenv
 from flask import Flask, Response, jsonify, render_template, request, url_for
+from werkzeug.exceptions import HTTPException
 from werkzeug.middleware.proxy_fix import ProxyFix
 
 from web_search import (
@@ -257,6 +258,23 @@ COMFY_UI_INPUT_DIRECTORY = os.environ.get(
 COMFY_UI_OUTPUT_DIRECTORY = os.environ.get(
     "COMFY_UI_OUTPUT_DIRECTORY", ""
 ).strip()
+
+DEFAULT_WHISPER_DIR = Path(r"C:\whisper.cpp")
+WHISPER_DIR = Path(
+    os.environ.get("WHISPER_DIR", str(DEFAULT_WHISPER_DIR))
+).expanduser().resolve()
+WHISPER_SERVER_PATH = Path(
+    os.environ.get(
+        "WHISPER_SERVER_PATH", str(WHISPER_DIR / "whisper-server.exe")
+    )
+).expanduser().resolve()
+WHISPER_MODELS_DIR = Path(
+    os.environ.get("WHISPER_MODELS_DIR", str(WHISPER_DIR / "models"))
+).expanduser().resolve()
+WHISPER_MODEL = os.environ.get("WHISPER_MODEL", "").strip()
+WHISPER_HOST = os.environ.get("WHISPER_HOST", "0.0.0.0").strip() or "0.0.0.0"
+WHISPER_PORT = int(os.environ.get("WHISPER_PORT", "8189"))
+WHISPER_LANGUAGE = os.environ.get("WHISPER_LANGUAGE", "").strip()
 
 
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -1311,8 +1329,195 @@ class ComfyUIServerManager:
         except (OSError, urllib.error.URLError):
             EVENT_LOG.append("manager", "could not unload ComfyUI models")
             return False
+        except Exception:
+            LOGGER.exception("Failed to unload ComfyUI models")
+            EVENT_LOG.append("manager", "could not unload ComfyUI models")
+            return False
         EVENT_LOG.append("manager", "ComfyUI models unloaded")
         return True
+
+    def shutdown(self) -> None:
+        with self._lock:
+            if self._process is None or self._process.poll() is not None:
+                return
+        try:
+            self.stop()
+        except Exception:
+            pass
+
+
+class WhisperServerManager:
+    """Run and track the whisper.cpp HTTP server."""
+
+    def __init__(
+        self,
+        directory: Path,
+        executable: Path,
+        host: str,
+        port: int,
+    ) -> None:
+        self.directory = directory
+        self.executable = executable
+        self.host = host
+        self.port = port
+        self._process: subprocess.Popen[str] | None = None
+        self._started_at: str | None = None
+        self._lock = threading.RLock()
+
+    def resolve_model(self) -> Path:
+        if WHISPER_MODEL:
+            candidate = Path(WHISPER_MODEL).expanduser()
+            if not candidate.is_absolute():
+                candidate = WHISPER_MODELS_DIR / candidate
+            return candidate.resolve()
+        preferred = WHISPER_MODELS_DIR / "model.bin"
+        if preferred.is_file():
+            return preferred.resolve()
+        candidates = sorted(
+            (
+                path
+                for path in WHISPER_MODELS_DIR.glob("*")
+                if path.is_file() and path.suffix.lower() in {".bin", ".gguf"}
+            ),
+            key=lambda item: item.name.lower(),
+        )
+        if not candidates:
+            return preferred.resolve()
+        return candidates[0].resolve()
+
+    def build_command(self) -> list[str]:
+        if not self.directory.is_dir():
+            raise FileNotFoundError(
+                f"whisper.cpp directory not found: {self.directory}"
+            )
+        if not self.executable.is_file():
+            raise FileNotFoundError(
+                f"whisper-server executable not found: {self.executable}"
+            )
+        model_path = self.resolve_model()
+        if not model_path.is_file():
+            raise FileNotFoundError(f"whisper model not found: {model_path}")
+        command = [
+            str(self.executable),
+            "-m",
+            str(model_path),
+            "--host",
+            self.host,
+            "--port",
+            str(self.port),
+        ]
+        if WHISPER_LANGUAGE:
+            command.extend(["-l", WHISPER_LANGUAGE])
+        return command
+
+    def _matching_processes(self) -> list[psutil.Process]:
+        expected = normalized_path(self.executable)
+        matches: list[psutil.Process] = []
+        for process in psutil.process_iter(["pid", "exe"]):
+            try:
+                executable = process.info.get("exe")
+                if (
+                    executable
+                    and normalized_path(executable) == expected
+                    and process.is_running()
+                ):
+                    matches.append(process)
+            except (psutil.AccessDenied, psutil.NoSuchProcess, OSError):
+                continue
+        return matches
+
+    def _capture_output(self, process: subprocess.Popen[str]) -> None:
+        if process.stdout is None:
+            return
+        try:
+            for line in iter(process.stdout.readline, ""):
+                EVENT_LOG.append("whisper-server", line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            try:
+                process.stdout.close()
+            except OSError:
+                pass
+            return_code = process.poll()
+            if return_code is not None:
+                EVENT_LOG.append(
+                    "manager", f"whisper-server exited with code {return_code}"
+                )
+
+    def status(self) -> dict[str, Any]:
+        with self._lock:
+            matches = self._matching_processes()
+            process = matches[0] if matches else None
+            try:
+                model_path = str(self.resolve_model())
+            except OSError:
+                model_path = None
+            if process is None:
+                self._process = None
+                self._started_at = None
+                return {
+                    "running": False,
+                    "pid": None,
+                    "host": self.host,
+                    "port": self.port,
+                    "model": model_path,
+                    "started_at": None,
+                    "process_count": 0,
+                    "owned": False,
+                }
+            owned = self._process is not None and self._process.pid == process.pid
+            return {
+                "running": True,
+                "pid": process.pid,
+                "host": self.host,
+                "port": self.port,
+                "model": model_path,
+                "started_at": self._started_at if owned else None,
+                "process_count": len(matches),
+                "owned": owned,
+            }
+
+    def start(self) -> dict[str, Any]:
+        with self._lock:
+            command = self.build_command()
+            if self._matching_processes():
+                self.stop()
+            EVENT_LOG.append("manager", subprocess.list2cmdline(command))
+            creation_flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+            try:
+                process = subprocess.Popen(
+                    command,
+                    cwd=str(self.directory),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    shell=False,
+                    creationflags=creation_flags,
+                )
+            except OSError as exc:
+                raise RuntimeError(f"could not start whisper-server: {exc}") from exc
+            self._process = process
+            self._started_at = utc_now()
+            threading.Thread(
+                target=self._capture_output,
+                args=(process,),
+                name="whisper-output-reader",
+                daemon=True,
+            ).start()
+            return self.status()
+
+    def stop(self) -> dict[str, Any]:
+        with self._lock:
+            for process in self._matching_processes():
+                terminate_process_tree(process)
+            self._process = None
+            self._started_at = None
+            return self.status()
 
     def shutdown(self) -> None:
         with self._lock:
@@ -1520,6 +1725,9 @@ manager = LlamaServerManager(LLAMA_SERVER_PATH, MODELS_DIR)
 comfy_manager = ComfyUIServerManager(
     COMFY_UI_DIR, COMFY_UI_PYTHON, COMFY_UI_MAIN, COMFY_UI_HOST, COMFY_UI_PORT
 )
+whisper_manager = WhisperServerManager(
+    WHISPER_DIR, WHISPER_SERVER_PATH, WHISPER_HOST, WHISPER_PORT
+)
 resource_monitor = ResourceMonitor()
 
 app = Flask(
@@ -1630,9 +1838,21 @@ def api_stop() -> Response:
 
 @app.post("/api/unload-all")
 def api_unload_all() -> Response:
-    manager.stop()
-    comfy_manager.unload_models()
-    return jsonify(manager.status())
+    errors: list[str] = []
+    try:
+        manager.stop()
+    except Exception as exc:
+        LOGGER.exception("Failed to stop llama-server during unload-all")
+        errors.append(f"llama.cpp: {exc}")
+    try:
+        comfy_manager.unload_models()
+    except Exception as exc:
+        LOGGER.exception("Failed to unload ComfyUI models during unload-all")
+        errors.append(f"ComfyUI: {exc}")
+    status = manager.status()
+    if errors:
+        status["errors"] = errors
+    return jsonify(status)
 
 
 @app.post("/api/restart")
@@ -1694,6 +1914,36 @@ def api_comfy_start() -> tuple[Response, int] | Response:
 @app.post("/api/comfy/stop")
 def api_comfy_stop() -> Response:
     return jsonify(comfy_manager.stop())
+
+
+@app.get("/api/whisper/status")
+def api_whisper_status() -> Response:
+    return jsonify(whisper_manager.status())
+
+
+@app.post("/api/whisper/start")
+def api_whisper_start() -> tuple[Response, int] | Response:
+    try:
+        return jsonify(whisper_manager.start())
+    except (ValueError, FileNotFoundError) as exc:
+        return jsonify({"error": str(exc)}), 400
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 409
+
+
+@app.post("/api/whisper/stop")
+def api_whisper_stop() -> Response:
+    return jsonify(whisper_manager.stop())
+
+
+@app.post("/api/whisper/restart")
+def api_whisper_restart() -> tuple[Response, int] | Response:
+    try:
+        return jsonify(whisper_manager.start())
+    except (ValueError, FileNotFoundError) as exc:
+        return jsonify({"error": str(exc)}), 400
+    except RuntimeError as exc:
+        return jsonify({"error": str(exc)}), 409
 
 
 @app.get("/api/command")
@@ -1776,6 +2026,9 @@ def too_large(_: Exception) -> tuple[Response, int]:
 
 @app.errorhandler(Exception)
 def unhandled_error(exc: Exception) -> tuple[Response, int]:
+    if isinstance(exc, HTTPException):
+        return jsonify({"error": exc.description}), exc.code or 500
+    LOGGER.exception("Unhandled server error")
     return jsonify({"error": "internal server error"}), 500
 
 
@@ -2229,6 +2482,7 @@ def run() -> int:
         LOGGER.info("Shutting down")
         manager.shutdown()
         comfy_manager.shutdown()
+        whisper_manager.shutdown()
         resource_monitor.shutdown()
         server.close()
         for service in reversed(services):
@@ -2311,6 +2565,7 @@ def run() -> int:
 
 atexit.register(manager.shutdown)
 atexit.register(comfy_manager.shutdown)
+atexit.register(whisper_manager.shutdown)
 atexit.register(resource_monitor.shutdown)
 
 if __name__ == "__main__":

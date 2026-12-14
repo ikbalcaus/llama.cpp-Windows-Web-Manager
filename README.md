@@ -241,6 +241,46 @@ hosting requires a recent ComfyUI frontend that derives its API base from
 `location.pathname`; upgrade ComfyUI if the page loads but API calls fail under
 `/8188/`.
 
+## Whisper.cpp (API only)
+
+The optional whisper.cpp server at `C:\whisper.cpp` is managed entirely through
+the API. It has no panel, tray entry, or startup message. It is **not** started
+automatically.
+
+- Executable: `C:\whisper.cpp\whisper-server.exe`
+- Model: `C:\whisper.cpp\models\model.bin` (or the configured `WHISPER_MODEL`)
+- Host/port: `0.0.0.0:8189`
+
+```dotenv
+WHISPER_DIR=C:\whisper.cpp
+WHISPER_SERVER_PATH=C:\whisper.cpp\whisper-server.exe
+WHISPER_MODELS_DIR=C:\whisper.cpp\models
+WHISPER_MODEL=
+WHISPER_HOST=0.0.0.0
+WHISPER_PORT=8189
+```
+
+Control it through the manager API:
+
+```text
+GET  /api/whisper/status    current process state
+POST /api/whisper/start     start whisper-server
+POST /api/whisper/stop      stop whisper-server
+POST /api/whisper/restart   restart whisper-server
+```
+
+Example:
+
+```powershell
+curl.exe -m 30 -X POST "https://<machine>.<tailnet>.ts.net/8081/api/whisper/start"
+```
+
+Once running, the whisper HTTP API is available directly on port `8189`
+(for example, `POST http://<lan-or-tailscale-ip>:8189/inference`). whisper-server
+output appears in the management console under the `whisper-server` source and
+in `logs\manager.log`. The manager stops a whisper-server it started when the
+app exits.
+
 ## Model management
 
 **Unload models** in the Model Library header stops every running llama-server
@@ -386,6 +426,13 @@ required and will fail startup if missing.
 | `COMFY_UI_EXTRA_MODEL_PATHS_CONFIG` | *(empty)* | Adds `--extra-model-paths-config <yaml>` |
 | `COMFY_UI_INPUT_DIRECTORY` | *(empty)* | Adds `--input-directory <path>` |
 | `COMFY_UI_OUTPUT_DIRECTORY` | *(empty)* | Adds `--output-directory <path>` |
+| `WHISPER_DIR` | `C:\whisper.cpp` | whisper.cpp installation folder |
+| `WHISPER_SERVER_PATH` | `<WHISPER_DIR>\whisper-server.exe` | whisper-server executable |
+| `WHISPER_MODELS_DIR` | `<WHISPER_DIR>\models` | Folder where the whisper model is looked up |
+| `WHISPER_MODEL` | *(empty)* | Explicit model path; empty auto-detects `model.bin` or the only `.bin`/`.gguf` |
+| `WHISPER_HOST` | `0.0.0.0` | whisper-server bind host |
+| `WHISPER_PORT` | `8189` | whisper-server bind port |
+| `WHISPER_LANGUAGE` | *(empty)* | Optional `-l` value, for example `auto` or `en` |
 | `WEB_SEARCH_MAX_RESULTS` | `5` | Max results per search (1–20) |
 | `WEB_SEARCH_TIMEOUT` | `15` | Per-request timeout in seconds (1–120) |
 | `WEB_FETCH_MAX_CHARS` | `30000` | Max characters extracted per URL (2000–100000) |
@@ -443,6 +490,10 @@ unexpected errors.
 | `GET` | `/api/comfy/status` | ComfyUI process state |
 | `POST` | `/api/comfy/start` | Start ComfyUI |
 | `POST` | `/api/comfy/stop` | Stop the detected ComfyUI process |
+| `GET` | `/api/whisper/status` | whisper-server process state |
+| `POST` | `/api/whisper/start` | Start whisper-server on port 8189 |
+| `POST` | `/api/whisper/stop` | Stop the detected whisper-server process |
+| `POST` | `/api/whisper/restart` | Restart whisper-server |
 
 All process commands use argument lists, `shell=False`, validated model
 filenames, and absolute paths.
